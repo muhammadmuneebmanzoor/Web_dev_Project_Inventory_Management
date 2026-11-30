@@ -7,9 +7,18 @@ $toDate = $_GET['to_date'] ?? '';
 $exportAll = isset($_GET['export']) && $_GET['export'] === 'all';
 
 $sql = "
-    SELECT s.*, p.name AS product_name, p.sku
+    SELECT s.*, p.name AS product_name, p.sku,
+           COALESCE(r.returned_qty, 0) AS returned_qty,
+           COALESCE(r.refund_amount, 0) AS refund_amount
     FROM sales s
     LEFT JOIN products p ON s.product_id = p.id
+    LEFT JOIN (
+        SELECT sale_id,
+               SUM(returned_qty) AS returned_qty,
+               SUM(refund_amount) AS refund_amount
+        FROM returns_log
+        GROUP BY sale_id
+    ) r ON r.sale_id = s.id
     WHERE 1=1
 ";
 
@@ -39,9 +48,24 @@ $salesRes = mysqli_stmt_get_result($stmt);
 
 $rows = [];
 $totalRevenue = 0;
+$totalRefunds = 0;
+$totalNetRevenue = 0;
+
 while ($r = mysqli_fetch_assoc($salesRes)) {
+    $qtySold = (int)$r['quantity_sold'];
+    $retQty = (int)$r['returned_qty'];
+    $netQty = max(0, $qtySold - $retQty);
+    $grossAmt = (float)$r['total_amount'];
+    $refundAmt = (float)$r['refund_amount'];
+    $netAmt = max(0, $grossAmt - $refundAmt);
+
+    $r['net_qty'] = $netQty;
+    $r['net_amount'] = $netAmt;
+
     $rows[] = $r;
-    $totalRevenue += (float)$r['total_amount'];
+    $totalRevenue += $grossAmt;
+    $totalRefunds += $refundAmt;
+    $totalNetRevenue += $netAmt;
 }
 mysqli_stmt_close($stmt);
 
@@ -51,7 +75,7 @@ if ($exportAll) {
     header("Content-Disposition: attachment; filename=" . $filename);
 
     $out = fopen("php://output", "w");
-    fputcsv($out, ["Sale ID", "Date & Time", "SKU", "Product", "Customer", "Phone", "Quantity", "Unit Price", "Total Amount"]);
+    fputcsv($out, ["Sale ID", "Date & Time", "SKU", "Product", "Customer", "Phone", "Sold Qty", "Returned Qty", "Net Qty", "Unit Price", "Gross Total", "Refund Amount", "Net Total"]);
 
     foreach ($rows as $row) {
         fputcsv($out, [
@@ -62,12 +86,16 @@ if ($exportAll) {
             $row['customer_name'],
             $row['customer_phone'],
             (int)$row['quantity_sold'],
+            (int)$row['returned_qty'],
+            (int)$row['net_qty'],
             number_format((float)$row['unit_price'], 2, '.', ''),
-            number_format((float)$row['total_amount'], 2, '.', '')
+            number_format((float)$row['total_amount'], 2, '.', ''),
+            number_format((float)$row['refund_amount'], 2, '.', ''),
+            number_format((float)$row['net_amount'], 2, '.', '')
         ]);
     }
 
-    fputcsv($out, ["", "", "", "", "", "", "", "Total Revenue", number_format($totalRevenue, 2, '.', '')]);
+    fputcsv($out, ["", "", "", "", "", "", "", "", "", "Totals", number_format($totalRevenue, 2, '.', ''), number_format($totalRefunds, 2, '.', ''), number_format($totalNetRevenue, 2, '.', '')]);
     fclose($out);
     exit();
 }
@@ -102,7 +130,11 @@ include 'includes/header.php';
         </div>
     </form>
     <p style="margin-top:16px; font-size:15px; font-weight:700; color:var(--text-heading);">
-        Filtered Sales Total: <?php echo number_format($totalRevenue, 2); ?>
+        Gross Sales: <?php echo number_format($totalRevenue, 2); ?>
+        &nbsp;|&nbsp;
+        Total Refunds: <?php echo number_format($totalRefunds, 2); ?>
+        &nbsp;|&nbsp;
+        Net Sales Total: <?php echo number_format($totalNetRevenue, 2); ?>
     </p>
 </div>
 
@@ -116,9 +148,12 @@ include 'includes/header.php';
                 <th>Product</th>
                 <th>Customer</th>
                 <th>Phone</th>
-                <th>Qty</th>
+                <th>Sold Qty</th>
+                <th>Returned</th>
+                <th>Net Qty</th>
                 <th>Unit Price</th>
-                <th>Total</th>
+                <th>Refund</th>
+                <th>Net Total</th>
                 <th class="no-print">Receipt</th>
             </tr>
         </thead>
@@ -132,8 +167,17 @@ include 'includes/header.php';
                         <td><?php echo htmlspecialchars($row['customer_name']); ?></td>
                         <td><?php echo htmlspecialchars($row['customer_phone']); ?></td>
                         <td><?php echo (int)$row['quantity_sold']; ?></td>
+                        <td>
+                            <?php if ((int)$row['returned_qty'] > 0): ?>
+                                <span class="badge badge-low">-<?php echo (int)$row['returned_qty']; ?></span>
+                            <?php else: ?>
+                                0
+                            <?php endif; ?>
+                        </td>
+                        <td><strong><?php echo (int)$row['net_qty']; ?></strong></td>
                         <td><?php echo number_format((float)$row['unit_price'], 2); ?></td>
-                        <td><?php echo number_format((float)$row['total_amount'], 2); ?></td>
+                        <td><?php echo (float)$row['refund_amount'] > 0 ? '-' . number_format((float)$row['refund_amount'], 2) : '0.00'; ?></td>
+                        <td><strong><?php echo number_format((float)$row['net_amount'], 2); ?></strong></td>
                         <td class="no-print">
                             <a href="receipt.php?sale_id=<?php echo (int)$row['id']; ?>" class="btn btn-sm">Receipt</a>
                         </td>
@@ -141,7 +185,7 @@ include 'includes/header.php';
                 <?php endforeach; ?>
             <?php else: ?>
                 <tr>
-                    <td colspan="9">No sales records found.</td>
+                    <td colspan="12">No sales records found.</td>
                 </tr>
             <?php endif; ?>
         </tbody>
